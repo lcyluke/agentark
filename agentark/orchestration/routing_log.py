@@ -65,26 +65,65 @@ CREATE INDEX IF NOT EXISTS idx_routing_log_corrected ON routing_log(corrected_to
     WHERE corrected_to IS NOT NULL;
 """
 
+# 影子模式字段(2026-09-14): 模型判定与规则判定并行记录,不接管
+_SHADOW_COLUMNS = (
+    ("shadow_agent", "TEXT"),       # 影子模型判定的Agent
+    ("shadow_confidence", "REAL"),  # 模型置信度(KNN predict_proba)
+    ("shadow_top3", "TEXT"),        # top3候选JSON
+    ("shadow_model", "TEXT"),       # 模型版本标识
+)
+
+
+def _ensure_shadow_columns(conn: sqlite3.Connection):
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(routing_log)")}
+    for name, typ in _SHADOW_COLUMNS:
+        if name not in cols:
+            conn.execute(f"ALTER TABLE routing_log ADD COLUMN {name} {typ}")
+
 
 def _conn() -> sqlite3.Connection:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(DB_PATH, timeout=5)
     conn.executescript(_SCHEMA)
+    _ensure_shadow_columns(conn)
     return conn
+
+
+SHADOW_URL = os.environ.get("FLEET_SHADOW_URL", "http://127.0.0.1:3459/route")
+
+
+def _query_shadow(message: str) -> Optional[dict]:
+    """调用影子推理服务。超时/未启动都静默返回None,绝不拖慢主流程。"""
+    try:
+        import urllib.request
+        req = urllib.request.Request(
+            SHADOW_URL,
+            data=json.dumps({"message": message[:500]}).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=2) as resp:
+            return json.loads(resp.read())
+    except Exception:
+        return None  # 影子服务没开=正常情况,静默
 
 
 def log_route(message: str, result, source: str = "rule") -> int:
     """记录一次路由决策。result 是 message_router.RouteResult。
 
+    影子模式(2026-09-14): 同时调用本地KNN模型服务,模型判定与规则
+    判定并排落库对比——模型不接管路由,只攒证据。
     返回日志行 id（用于后续 correct_route）。
     任何异常都不向外抛——日志失败绝不能影响路由主流程。
     """
+    shadow = _query_shadow(message)
     try:
         with _conn() as conn:
             cur = conn.execute(
                 "INSERT INTO routing_log "
-                "(ts, message, project, category, agent_profile, confidence, keywords, source) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                "(ts, message, project, category, agent_profile, confidence, keywords, source, "
+                " shadow_agent, shadow_confidence, shadow_top3, shadow_model) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     datetime.now().isoformat(timespec="seconds"),
                     message[:2000],
@@ -94,6 +133,10 @@ def log_route(message: str, result, source: str = "rule") -> int:
                     float(result.confidence),
                     json.dumps(result.keywords_matched, ensure_ascii=False),
                     source,
+                    shadow.get("agent_profile") if shadow else None,
+                    shadow.get("confidence") if shadow else None,
+                    json.dumps(shadow.get("top3", []), ensure_ascii=False) if shadow else None,
+                    shadow.get("model") if shadow else None,
                 ),
             )
             return int(cur.lastrowid or 0)
@@ -136,6 +179,49 @@ def stats() -> dict:
         return {"error": str(e)}
 
 
+def shadow_compare() -> dict:
+    """影子模式对比报告:规则vs模型分歧率、金标签上各自的准确率。
+
+    切主判据(写死在这里,防止将来凭感觉拍脑袋):
+      金标签样本≥100 且 模型准确率高于规则≥10个百分点 → 可以切主
+    """
+    try:
+        with _conn() as conn:
+            total = conn.execute(
+                "SELECT COUNT(*) FROM routing_log WHERE shadow_agent IS NOT NULL"
+            ).fetchone()[0]
+            agree = conn.execute(
+                "SELECT COUNT(*) FROM routing_log "
+                "WHERE shadow_agent IS NOT NULL AND shadow_agent = agent_profile"
+            ).fetchone()[0]
+            # 金标签上的准确率对比(corrected_to=人工确认的正确答案)
+            gold = conn.execute(
+                "SELECT COUNT(*) FROM routing_log "
+                "WHERE corrected_to IS NOT NULL AND shadow_agent IS NOT NULL"
+            ).fetchone()[0]
+            rule_right = conn.execute(
+                "SELECT COUNT(*) FROM routing_log "
+                "WHERE corrected_to IS NOT NULL AND shadow_agent IS NOT NULL "
+                "AND agent_profile = corrected_to"
+            ).fetchone()[0]
+            model_right = conn.execute(
+                "SELECT COUNT(*) FROM routing_log "
+                "WHERE corrected_to IS NOT NULL AND shadow_agent IS NOT NULL "
+                "AND shadow_agent = corrected_to"
+            ).fetchone()[0]
+            return {
+                "shadow_covered": total,
+                "agree": agree,
+                "agree_rate": round(agree / total, 3) if total else None,
+                "gold_labels": gold,
+                "rule_acc_on_gold": round(rule_right / gold, 3) if gold else None,
+                "model_acc_on_gold": round(model_right / gold, 3) if gold else None,
+                "switch_criteria": "gold>=100 且 model_acc - rule_acc >= 0.10",
+            }
+    except Exception as e:
+        return {"error": str(e)}
+
+
 def export_training_set(out_path: str = "", min_rows: int = 0) -> str:
     """导出训练集 JSONL: {"text": 消息, "label": 去向, "weak": 是否弱标签}
 
@@ -163,5 +249,7 @@ if __name__ == "__main__":
     import sys
     if len(sys.argv) > 1 and sys.argv[1] == "export":
         print(export_training_set())
+    elif len(sys.argv) > 1 and sys.argv[1] == "shadow":
+        print(json.dumps(shadow_compare(), ensure_ascii=False, indent=2))
     else:
         print(json.dumps(stats(), ensure_ascii=False, indent=2))
