@@ -371,7 +371,7 @@ class MessageRouter:
             "auth": "授权管理",
         }
 
-        return RouteResult(
+        result = RouteResult(
             project=best_project,
             project_name=project.name,
             project_emoji=project.emoji,
@@ -384,6 +384,16 @@ class MessageRouter:
             keywords_matched=matched_keywords[:15],
             reasoning=f"{project.name} × {cat_names.get(category, category)} → {agent_role}",
         )
+
+        # 2026-09-14 数据飞轮：每次决策落库（训练路由模型的数据资产）。
+        # 失败静默，绝不影响路由主流程。见 orchestration/routing_log.py
+        try:
+            from .routing_log import log_route
+            log_route(message, result)
+        except Exception:
+            pass
+
+        return result
 
     # ── 矩阵 ─────────────────────────────────────────────
 
