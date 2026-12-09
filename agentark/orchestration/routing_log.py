@@ -37,7 +37,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional
 
@@ -179,6 +179,117 @@ def stats() -> dict:
         return {"error": str(e)}
 
 
+def maturity() -> dict:
+    """R0-R5 成熟度等级 + 距下一级进度（数据驱动，防拍脑袋）。
+
+    等级定义与 Parsimo-Smart-MRouter-Train/ROADMAP.md 对齐:
+      R0 规则正则主路由（基线）
+      R1 KNN影子运行     — 影子判定落库≥1条
+      R2 KNN切主就绪     — 金标签≥100 且 模型acc-规则acc≥10pp
+      R3 缓存+主动学习   — 日志≥1000 且 金标≥300 且 模型金标acc≥85%
+      R4 决策模型上线    — 金标≥3000 且 模型金标acc≥90%（ECE<5%另行人工评审）
+      R5 自主优化        — 金标≥10000 且 近30天纠正率<2%
+    """
+    try:
+        with _conn() as conn:
+            total = conn.execute("SELECT COUNT(*) FROM routing_log").fetchone()[0]
+            shadow_covered = conn.execute(
+                "SELECT COUNT(*) FROM routing_log WHERE shadow_agent IS NOT NULL"
+            ).fetchone()[0]
+            gold = conn.execute(
+                "SELECT COUNT(*) FROM routing_log "
+                "WHERE corrected_to IS NOT NULL AND shadow_agent IS NOT NULL"
+            ).fetchone()[0]
+            rule_right = conn.execute(
+                "SELECT COUNT(*) FROM routing_log "
+                "WHERE corrected_to IS NOT NULL AND shadow_agent IS NOT NULL "
+                "AND agent_profile = corrected_to"
+            ).fetchone()[0]
+            model_right = conn.execute(
+                "SELECT COUNT(*) FROM routing_log "
+                "WHERE corrected_to IS NOT NULL AND shadow_agent IS NOT NULL "
+                "AND shadow_agent = corrected_to"
+            ).fetchone()[0]
+            cutoff = (datetime.now() - timedelta(days=30)).isoformat(timespec="seconds")
+            t30 = conn.execute(
+                "SELECT COUNT(*) FROM routing_log WHERE ts >= ?", (cutoff,)
+            ).fetchone()[0]
+            c30 = conn.execute(
+                "SELECT COUNT(*) FROM routing_log "
+                "WHERE ts >= ? AND corrected_to IS NOT NULL", (cutoff,)
+            ).fetchone()[0]
+    except Exception as e:
+        return {"error": str(e)}
+
+    rule_acc = rule_right / gold if gold else None
+    model_acc = model_right / gold if gold else None
+    gap = (model_right - rule_right) / gold if gold else None
+    corr30 = (c30 / t30) if t30 else None
+
+    # 判据三元组: (达标?, 显示文本, 进度0~1)
+    def num(label, cur, need):
+        return (cur >= need, f"{label} {cur}/{need}", min(cur / need, 1.0))
+
+    def acc(label, cur, need):
+        if cur is None:
+            return (False, f"{label} 待评估(需金标)/{need:.0%}", 0.0)
+        return (cur >= need, f"{label} {cur:.1%}/{need:.0%}", min(cur / need, 1.0))
+
+    gap_item = (
+        gap is not None and gap >= 0.10,
+        "模型-规则 " + (f"{gap * 100:+.1f}pp/+10pp" if gap is not None else "待评估(需金标)"),
+        min(max(gap, 0.0) / 0.10, 1.0) if gap is not None else 0.0,
+    )
+    corr_item = (
+        corr30 is not None and corr30 < 0.02,
+        "近30天纠正率 " + (f"{corr30:.1%}/<2%" if corr30 is not None else "无近30天数据"),
+        1.0 if (corr30 is not None and corr30 < 0.02) else 0.0,
+    )
+
+    levels = [
+        ("R0", "规则正则主路由", []),
+        ("R1", "KNN影子运行", [num("影子判定", shadow_covered, 1)]),
+        ("R2", "KNN切主就绪", [num("金标签", gold, 100), gap_item]),
+        ("R3", "缓存+主动学习", [num("日志", total, 1000),
+                                num("金标签", gold, 300),
+                                acc("模型金标acc", model_acc, 0.85)]),
+        ("R4", "决策模型上线", [num("金标签", gold, 3000),
+                               acc("模型金标acc", model_acc, 0.90)]),
+        ("R5", "自主优化", [num("金标签", gold, 10000), corr_item]),
+    ]
+
+    current = 0
+    for i, (_code, _name, crits) in enumerate(levels):
+        if all(c[0] for c in crits):
+            current = i
+        else:
+            break
+
+    cur_code, cur_name, _ = levels[current]
+    if current + 1 < len(levels):
+        nxt_code, nxt_name, crits = levels[current + 1]
+        unmet = [c[1] for c in crits if not c[0]]
+        met = [c[1] for c in crits if c[0]]
+        progress = round(sum(c[2] for c in crits) / len(crits), 3) if crits else 1.0
+        promotion = f"{cur_code} → {nxt_code}: " + " · ".join(unmet or ["判据已达标,待执行切换动作"])
+    else:
+        nxt_code = nxt_name = None
+        unmet, met = [], []
+        progress = 1.0
+        promotion = f"{cur_code}: 已到顶级"
+
+    return {
+        "level": cur_code,
+        "level_name": cur_name,
+        "next_level": nxt_code,
+        "next_name": nxt_name,
+        "promotion": promotion,
+        "progress_to_next": progress,
+        "met": met,
+        "unmet": unmet,
+    }
+
+
 def shadow_compare() -> dict:
     """影子模式对比报告:规则vs模型分歧率、金标签上各自的准确率。
 
@@ -209,7 +320,7 @@ def shadow_compare() -> dict:
                 "WHERE corrected_to IS NOT NULL AND shadow_agent IS NOT NULL "
                 "AND shadow_agent = corrected_to"
             ).fetchone()[0]
-            return {
+            report = {
                 "shadow_covered": total,
                 "agree": agree,
                 "agree_rate": round(agree / total, 3) if total else None,
@@ -218,6 +329,13 @@ def shadow_compare() -> dict:
                 "model_acc_on_gold": round(model_right / gold, 3) if gold else None,
                 "switch_criteria": "gold>=100 且 model_acc - rule_acc >= 0.10",
             }
+            # R0-R5 成熟度: 当前等级+距下一级进度(详见 maturity() 与仓库 ROADMAP.md)
+            m = maturity()
+            if "error" not in m:
+                report["maturity_level"] = f"{m['level']} {m['level_name']}"
+                report["promotion"] = m["promotion"]
+                report["progress_to_next"] = m["progress_to_next"]
+            return report
     except Exception as e:
         return {"error": str(e)}
 
@@ -251,5 +369,7 @@ if __name__ == "__main__":
         print(export_training_set())
     elif len(sys.argv) > 1 and sys.argv[1] == "shadow":
         print(json.dumps(shadow_compare(), ensure_ascii=False, indent=2))
+    elif len(sys.argv) > 1 and sys.argv[1] == "maturity":
+        print(json.dumps(maturity(), ensure_ascii=False, indent=2))
     else:
         print(json.dumps(stats(), ensure_ascii=False, indent=2))
